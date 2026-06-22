@@ -94,6 +94,13 @@ class OrderResult(BaseModel):
     reason: Optional[str] = None
 
 
+class StrategyResult(BaseModel):
+    """Output of the StrategyAgent: which surfaced markets to research now."""
+    research: list[str] = Field(default_factory=list,
+                                description="symbols to research this cycle, best first")
+    rationale: str = ""
+
+
 class ExecutionParams(BaseModel):
     """Output of the ExecutionAgent: concrete order params."""
     order_type: Literal["limit", "market"] = "limit"

@@ -130,3 +130,38 @@ def test_kalshi_round_trip_cost_uses_fee_formula():
     cost = engine.round_trip_cost(0.5, 10, "event_contract", {})
     # per side: ceil(0.07*10*0.25*100)/100 = ceil(17.5)/100 = 0.18; x2 = 0.36
     assert cost == round(0.18 * 2, 2) or abs(cost - 0.36) < 1e-9
+
+
+# ---------- directional (crypto/stock) sizing ----------
+DIR_RISK = dict(RISK, directional_buy_threshold=0.55, directional_move_pct=0.03)
+
+
+def test_directional_long_sized_on_conviction():
+    # Strong P(up) on BTC spot 60000 with high confidence -> a long position.
+    r = engine.size(prob=0.75, price=60000.0, confidence=0.8, equity=100.0,
+                    risk=DIR_RISK, kind="crypto", fees={"crypto_taker": 0.0025})
+    assert r.qty > 0
+    assert r.edge > 0
+    # notional must respect max_position_pct of equity.
+    assert r.qty * 60000.0 <= 0.35 * 100.0 + 1e-9
+
+
+def test_directional_below_threshold_no_trade():
+    r = engine.size(prob=0.52, price=60000.0, confidence=0.9, equity=100.0,
+                    risk=DIR_RISK, kind="crypto", fees={"crypto_taker": 0.0025})
+    assert r.qty == 0
+    assert "threshold" in r.reason
+
+
+def test_directional_low_confidence_no_trade():
+    r = engine.size(prob=0.80, price=60000.0, confidence=0.40, equity=100.0,
+                    risk=DIR_RISK, kind="crypto", fees={"crypto_taker": 0.0025})
+    assert r.qty == 0
+    assert "confidence" in r.reason
+
+
+def test_directional_handles_high_spot_price():
+    # Previously fractional_kelly returned 0 for price>=1; spot must work now.
+    r = engine.size(prob=0.70, price=95000.0, confidence=0.7, equity=1000.0,
+                    risk=DIR_RISK, kind="crypto", fees={"crypto_taker": 0.0025})
+    assert r.qty > 0

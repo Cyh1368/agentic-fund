@@ -92,7 +92,7 @@ class Settings:
     twitter_max_candidates: int = 3       # cap candidates enriched per cycle (cost)
     twitter_daily_budget_usd: float = 0.50
     # Event tracking: when to re-evaluate a market we've already seen.
-    track_price_delta: float = 0.03       # re-research if price moves >= this
+    track_price_delta: float = 0.003      # re-research if price moves >= this FRACTION (0.3%)
     track_revalidate_hours: float = 6.0   # else re-research at least this often
     # News
     news_rss_feeds: list[str] = field(default_factory=list)
@@ -199,7 +199,7 @@ def load_settings(env_file: str | None = None, require_llm: bool = False) -> Set
         twitter_since_hours=int(_env_float("TWITTER_SINCE_HOURS", 24)),
         twitter_max_candidates=int(_env_float("TWITTER_MAX_CANDIDATES", 3)),
         twitter_daily_budget_usd=_env_float("TWITTER_DAILY_BUDGET_USD", 0.50),
-        track_price_delta=_env_float("TRACK_PRICE_DELTA", 0.03),
+        track_price_delta=_env_float("TRACK_PRICE_DELTA", 0.003),
         track_revalidate_hours=_env_float("TRACK_REVALIDATE_HOURS", 6.0),
         news_rss_feeds=[u.strip() for u in (_env("NEWS_RSS_FEEDS", "") or "").split(",") if u.strip()],
         models=models,

@@ -14,6 +14,7 @@ cold-started agent is never distorted by noise.
 """
 from __future__ import annotations
 
+import json
 from collections import Counter
 from dataclasses import dataclass, field, asdict
 
@@ -83,6 +84,158 @@ def build_memory(store, min_samples: int = MIN_SAMPLES) -> PerformanceMemory:
     m.edge_haircut = _edge_haircut(m, min_samples)
     m.patterns = category_patterns(store)
     return m
+
+
+def event_history(store, venue: str, symbol: str, timeline_cap: int = 20) -> dict | None:
+    """Full lifecycle of ONE event/asset, from the start of tracking until now.
+
+    Unlike a single prior-cycle snapshot, this assembles EVERYTHING the agent did
+    on this symbol and everything that happened afterwards, so a new decision is
+    made with the complete arc in view:
+
+      - every observation/decision in the trail (condensed; the tail is shown in
+        full, while older history is summarised so the prompt stays bounded),
+      - every executed trade (entries and settlements) with realized P&L,
+      - the outcome of resolved theses, the current open position and its
+        unrealized P&L, and lifetime realized P&L on this symbol,
+      - plain lessons mined from this symbol's own wins and losses.
+
+    Returns None when the symbol has no recorded history yet (a brand-new event).
+    """
+    decisions = store.decisions_for_symbol(symbol)
+    if not decisions:
+        return None
+    trades = store.trades_for_symbol(symbol)
+
+    # ---- per-symbol realized/closed P&L and outcomes ----
+    realized = sum(t.get("realized_pnl", 0.0) or 0.0 for t in trades)
+    closed = [t for t in trades if (t.get("realized_pnl") or 0.0) != 0.0]
+    wins = sum(1 for t in closed if t["realized_pnl"] > 0)
+    losses = sum(1 for t in closed if t["realized_pnl"] < 0)
+
+    # outcomes for any theses that traded this symbol
+    outcomes = {}
+    for t in trades:
+        tid = t.get("thesis_id")
+        if tid is not None and tid not in outcomes:
+            o = store.get_thesis_outcome(tid)
+            if o:
+                outcomes[tid] = "YES" if o.get("outcome") else "NO"
+
+    # current open position on this venue+symbol
+    open_pos = None
+    for p in store.open_positions():
+        if p["venue"] == venue and p["symbol"] == symbol and p.get("qty"):
+            open_pos = {"qty": round(p["qty"], 6), "avg_price": p["avg_price"],
+                        "unrealized_pnl": round(p.get("unrealized_pnl", 0.0), 4)}
+            break
+
+    # ---- condensed timeline (older history summarised, recent shown fully) ----
+    def _row(d):
+        try:
+            detail = json.loads(d.get("detail_json") or "{}")
+        except Exception:  # noqa: BLE001
+            detail = {}
+        keep = {k: detail[k] for k in (
+            "prob_estimate", "confidence", "final_prob", "final_conf",
+            "verdict", "is_already_priced", "qty", "edge", "price") if k in detail}
+        return {"ts": d["ts"], "stage": d["stage"], "action": d["action"],
+                "reason": (d.get("reason") or "")[:140], **keep}
+
+    n_total = len(decisions)
+    tail = decisions[-timeline_cap:]
+    timeline = [_row(d) for d in tail]
+    older = n_total - len(tail)
+
+    # ---- lessons mined from THIS symbol's realized outcomes ----
+    lessons: list[str] = []
+    for t in closed:
+        verb = "earned" if t["realized_pnl"] > 0 else "lost"
+        lessons.append(
+            f"A {t['side']} of {t['qty']} @ {t['price']} on {t['executed_at']} "
+            f"{verb} ${abs(t['realized_pnl']):.2f}"
+            + (f" (resolved {outcomes.get(t['thesis_id'])})" if outcomes.get(t.get('thesis_id')) else ""))
+    if open_pos:
+        lessons.append(
+            f"You currently HOLD {open_pos['qty']} @ {open_pos['avg_price']} "
+            f"(unrealized ${open_pos['unrealized_pnl']:.2f}) — this trade is not yet resolved; "
+            f"judge whether the original thesis still holds before adding or reversing.")
+
+    return {
+        "symbol": symbol, "venue": venue,
+        "first_tracked": decisions[0]["ts"], "observations": n_total,
+        "lifetime_realized_pnl": round(realized, 4),
+        "closed_trades": len(closed), "wins": wins, "losses": losses,
+        "open_position": open_pos,
+        "outcomes": outcomes,
+        "older_history_summarised": older,
+        "timeline": timeline,
+        "trades": [{"ts": t["executed_at"], "side": t["side"], "qty": t["qty"],
+                    "price": t["price"], "realized_pnl": round(t.get("realized_pnl", 0.0) or 0.0, 4)}
+                   for t in trades],
+        "lessons_from_this_event": lessons,
+    }
+
+
+def strategy_performance(store, min_n: int = 3) -> dict:
+    """Aggregate realized results by symbol AND by market category, so the
+    strategy layer can learn which HIGH-LEVEL approaches pay off and which lose.
+
+    Returns {"symbols": [...], "categories": [...]} where each entry is
+    {key, n, wins, losses, win_rate, pnl}. Only buckets with >= min_n closed
+    trades are kept (avoid learning from noise)."""
+    def _bucket(rows, key_fn):
+        agg: dict[str, dict] = {}
+        for r in rows:
+            k = key_fn(r)
+            d = agg.setdefault(k, {"key": k, "n": 0, "wins": 0, "losses": 0, "pnl": 0.0})
+            d["n"] += int(r.get("n", 1))
+            d["wins"] += int(r.get("wins", 0))
+            d["losses"] += int(r.get("losses", 0))
+            d["pnl"] += float(r.get("pnl", 0.0))
+        out = []
+        for d in agg.values():
+            if d["n"] < min_n:
+                continue
+            d["win_rate"] = round(d["wins"] / d["n"], 3) if d["n"] else None
+            d["pnl"] = round(d["pnl"], 4)
+            out.append(d)
+        return sorted(out, key=lambda x: x["pnl"], reverse=True)
+
+    sym = store.symbol_pnl()
+    # categories: reuse per-thesis realized P&L, classified by market text.
+    cat_rows = []
+    for r in store.thesis_pnl():
+        # count per THESIS (one resolved thesis = one sample) so win-rate is
+        # consistent with the wins/losses tallied below.
+        cat_rows.append({"cat": categorize(r.get("market", "")), "n": 1,
+                         "wins": 1 if r["pnl"] > 0 else 0, "losses": 1 if r["pnl"] < 0 else 0,
+                         "pnl": r["pnl"]})
+    return {"symbols": _bucket(sym, lambda r: r["symbol"]),
+            "categories": _bucket(cat_rows, lambda r: r["cat"])}
+
+
+def strategy_lessons_text(store, min_n: int = 3) -> str:
+    """Compact 'what works / what doesn't' summary for the strategy + research
+    agents, derived from realized P&L by symbol and category."""
+    perf = strategy_performance(store, min_n)
+    buckets = perf["symbols"] + [c for c in perf["categories"]
+                                 if c["key"] != "other"]
+    if not buckets:
+        return ""
+    parts = ["Strategy track record — what has and hasn't worked (use this to target "
+             "research where you have an edge, and avoid approaches that have lost):"]
+    for b in buckets:
+        wr = "n/a" if b["win_rate"] is None else f"{b['win_rate']:.0%}"
+        if b["pnl"] > 0:
+            parts.append(f"- WORKS — {b['key']}: {b['n']} closed, win-rate {wr}, "
+                         f"realized +${b['pnl']:.2f}. Keep prioritising this.")
+        elif b["pnl"] < 0:
+            parts.append(f"- LOSES — {b['key']}: {b['n']} closed, win-rate {wr}, "
+                         f"realized ${b['pnl']:.2f}. Deprioritise or demand a much stronger signal.")
+        else:
+            parts.append(f"- NEUTRAL — {b['key']}: {b['n']} closed, win-rate {wr}, flat P&L.")
+    return "\n".join(parts)
 
 
 def category_patterns(store, min_n: int = 4) -> list[str]:

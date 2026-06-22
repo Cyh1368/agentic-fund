@@ -59,8 +59,13 @@ def load_fixtures(path: str | None = None) -> dict:
         return json.load(f)
 
 
-def scan_candidates(settings, max_candidates: int = 5) -> list[Candidate]:
-    """Surface candidate opportunities. Prefers fixtures when present."""
+def scan_candidates(settings, max_candidates: int = 5,
+                    focus_symbols: list[str] | None = None) -> list[Candidate]:
+    """Surface candidate opportunities. Prefers fixtures when present.
+
+    `focus_symbols` are markets the operator explicitly asked to look into: they
+    are merged into the scan universe and always surfaced (never truncated)."""
+    focus = list(focus_symbols or [])
     fx = load_fixtures()
     if fx.get("candidates"):
         return [Candidate(**c) for c in fx["candidates"]][:max_candidates]
@@ -69,20 +74,27 @@ def scan_candidates(settings, max_candidates: int = 5) -> list[Candidate]:
     # interesting. A market with a fresh, on-topic catalyst is where edge
     # is most likely to exist (the market may not have repriced yet), so we
     # attach only the matching headlines and prioritise news-backed markets.
+    # Each venue is surfaced only when `scan: true` in venues.yaml — Kalshi and
+    # Polymarket trading are disabled for now; Alpaca directional trading is on.
     news = fetch_news(settings.news_rss_feeds)
+    vcfg = settings.venues.get("venues", {}) if isinstance(settings.venues, dict) else {}
     scored: list[tuple[int, Candidate]] = []
-    for m in market_kalshi.fetch_markets(limit=max_candidates * 4):
-        relevant, catalyst, score = match_news(m["market"], news)
-        scored.append((score, Candidate(
-            venue="kalshi", symbol=m["symbol"], market=m["market"],
-            price=m["price"], kind="event_contract",
-            news=relevant, catalyst=catalyst,
-        )))
+
+    if vcfg.get("kalshi", {}).get("scan", False):
+        for m in market_kalshi.fetch_markets(limit=max_candidates * 4):
+            relevant, catalyst, score = match_news(m["market"], news)
+            scored.append((score, Candidate(
+                venue="kalshi", symbol=m["symbol"], market=m["market"],
+                price=m["price"], kind="event_contract",
+                news=relevant, catalyst=catalyst,
+            )))
 
     # Polymarket is a real, free price feed; surface its markets as research
     # candidates too. It's read-only, so any edge found there routes to manual
     # execution (handled at the gate) rather than an auto order.
-    if getattr(settings, "polymarket_enabled", False):
+    pcfg = vcfg.get("polymarket", {})
+    if ((getattr(settings, "polymarket_enabled", False) or pcfg.get("enabled"))
+            and pcfg.get("scan", False)):
         from .ingest import market_polymarket
         for m in market_polymarket.fetch_markets(limit=max_candidates * 4):
             relevant, catalyst, score = match_news(m["market"], news)
@@ -92,9 +104,33 @@ def scan_candidates(settings, max_candidates: int = 5) -> list[Candidate]:
                 news=relevant, catalyst=catalyst,
             )))
 
+    # Alpaca directional candidates (crypto/stocks). These are priced at spot;
+    # the research agent predicts direction (P(up)) from Twitter + news, and the
+    # risk engine sizes a long via the directional path.
+    acfg = vcfg.get("alpaca", {})
+    if acfg.get("enabled") and acfg.get("scan", False):
+        from .ingest import market_alpaca
+        # Operator focus symbols join the configured universe (deduped).
+        universe = list(dict.fromkeys((acfg.get("symbols") or []) + focus))
+        if universe:
+            for m in market_alpaca.fetch_markets(universe, settings):
+                relevant, catalyst, score = match_news(m["market"], news)
+                scored.append((score, Candidate(
+                    venue="alpaca", symbol=m["symbol"], market=m["market"],
+                    price=m["price"], kind=m["kind"],
+                    news=relevant, catalyst=catalyst,
+                )))
+
     # Highest news-overlap first; markets with no catalyst fall to the back.
     scored.sort(key=lambda x: x[0], reverse=True)
-    return [c for _, c in scored[:max_candidates]]
+    chosen = [c for _, c in scored[:max_candidates]]
+    # Guarantee operator focus markets are surfaced even if ranking truncates them.
+    if focus:
+        have = {c.symbol for c in chosen}
+        for _, c in scored:
+            if c.symbol in focus and c.symbol not in have:
+                chosen.append(c); have.add(c.symbol)
+    return chosen
 
 
 def fixture_quotes() -> dict[str, float]:

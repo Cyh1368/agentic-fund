@@ -94,6 +94,16 @@ SCHEMA = {
             ts TEXT, cycle TEXT, stage TEXT, action TEXT,
             symbol TEXT, thesis_id INTEGER, reason TEXT, detail_json TEXT
         )""",
+    # LLM-generated plain-English narratives of WHY the agent decided what it
+    # did, keyed by thesis. Generated on demand by the dashboard and cached
+    # here so we don't re-spend tokens on every page refresh. `sig` is the id
+    # of the last decision row covered, so the cache invalidates when new
+    # decisions arrive for the thesis (e.g. after settlement).
+    "explanations": """
+        CREATE TABLE IF NOT EXISTS explanations (
+            thesis_id INTEGER PRIMARY KEY,
+            text TEXT, model TEXT, sig INTEGER, created_at TEXT
+        )""",
 }
 
 # Tables that form the Discord bridge contract.
@@ -186,6 +196,21 @@ class Store:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def symbol_pnl(self) -> list[dict]:
+        """Realized P&L per symbol from closed trades (realized_pnl != 0).
+
+        This is the raw material for strategy-level learning: which markets the
+        desk has actually made or lost money on."""
+        with self.conn() as c:
+            rows = c.execute(
+                "SELECT symbol, COALESCE(SUM(realized_pnl),0) AS pnl, COUNT(*) AS n, "
+                "SUM(CASE WHEN realized_pnl>0 THEN 1 ELSE 0 END) AS wins, "
+                "SUM(CASE WHEN realized_pnl<0 THEN 1 ELSE 0 END) AS losses "
+                "FROM trades WHERE realized_pnl IS NOT NULL AND realized_pnl != 0 "
+                "GROUP BY symbol ORDER BY pnl DESC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def predicted_edges(self) -> dict:
         """thesis_id -> predicted edge (from the SIZE decision), for comparing
         what the agent expected to make against what it actually made."""
@@ -230,6 +255,54 @@ class Store:
             return [dict(r) for r in c.execute(
                 "SELECT * FROM decision_log ORDER BY id").fetchall()]
 
+    def decisions_for_thesis(self, thesis_id: int) -> list[dict]:
+        """The full decision trail for one thesis, oldest first."""
+        with self.conn() as c:
+            return [dict(r) for r in c.execute(
+                "SELECT * FROM decision_log WHERE thesis_id=? ORDER BY id",
+                (thesis_id,)).fetchall()]
+
+    def decisions_for_symbol(self, symbol: str, limit: int = 0) -> list[dict]:
+        """The full decision trail for one symbol, oldest first.
+
+        limit=0 returns the entire history; a positive limit returns the most
+        recent `limit` rows (still in chronological order)."""
+        with self.conn() as c:
+            if limit and limit > 0:
+                rows = c.execute(
+                    "SELECT * FROM (SELECT * FROM decision_log WHERE symbol=? "
+                    "ORDER BY id DESC LIMIT ?) ORDER BY id", (symbol, limit)).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT * FROM decision_log WHERE symbol=? ORDER BY id",
+                    (symbol,)).fetchall()
+            return [dict(r) for r in rows]
+
+    def trades_for_symbol(self, symbol: str) -> list[dict]:
+        """All executed trades for a symbol, oldest first (entries + settlements)."""
+        with self.conn() as c:
+            return [dict(r) for r in c.execute(
+                "SELECT * FROM trades WHERE symbol=? ORDER BY id",
+                (symbol,)).fetchall()]
+
+    # ---- LLM explanations (dashboard-generated narratives) ----
+    def get_explanation(self, thesis_id: int) -> Optional[dict]:
+        with self.conn() as c:
+            r = c.execute("SELECT * FROM explanations WHERE thesis_id=?",
+                          (thesis_id,)).fetchone()
+            return dict(r) if r else None
+
+    def set_explanation(self, thesis_id: int, text: str, model: str, sig: int) -> None:
+        with self.conn() as c:
+            c.execute(
+                "INSERT INTO explanations(thesis_id,text,model,sig,created_at)"
+                " VALUES(?,?,?,?,?)"
+                " ON CONFLICT(thesis_id) DO UPDATE SET"
+                " text=excluded.text, model=excluded.model, sig=excluded.sig,"
+                " created_at=excluded.created_at",
+                (thesis_id, text, model, sig, _now()),
+            )
+
     def heartbeat(self, message: str = "loop alive") -> None:
         self.emit_event("info", "heartbeat", message)
 
@@ -268,6 +341,17 @@ class Store:
                 "INSERT OR REPLACE INTO thesis_outcomes(thesis_id,outcome,resolved_at) VALUES(?,?,?)",
                 (thesis_id, outcome, _now()),
             )
+
+    def get_thesis(self, thesis_id: int) -> Optional[dict]:
+        with self.conn() as c:
+            r = c.execute("SELECT * FROM theses WHERE id=?", (thesis_id,)).fetchone()
+            return dict(r) if r else None
+
+    def get_thesis_outcome(self, thesis_id: int) -> Optional[dict]:
+        with self.conn() as c:
+            r = c.execute("SELECT * FROM thesis_outcomes WHERE thesis_id=?",
+                          (thesis_id,)).fetchone()
+            return dict(r) if r else None
 
     def theses_with_outcomes(self) -> list[dict]:
         with self.conn() as c:
@@ -393,6 +477,16 @@ class Store:
         with self.conn() as c:
             return [dict(r) for r in c.execute(
                 "SELECT * FROM approvals WHERE status='pending' ORDER BY id").fetchall()]
+
+    def approved_approvals(self) -> list[dict]:
+        """Approvals an operator cleared but that haven't been executed yet.
+
+        These are acted on directly each cycle (independent of whether the
+        original candidate resurfaces in the scan), then marked 'consumed'.
+        """
+        with self.conn() as c:
+            return [dict(r) for r in c.execute(
+                "SELECT * FROM approvals WHERE status='approved' ORDER BY id").fetchall()]
 
     def latest_approval_for(self, symbol: str) -> Optional[dict]:
         """Most recent approval row whose intent targets `symbol`.

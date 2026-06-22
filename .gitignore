@@ -7,3 +7,5 @@ __pycache__/
 .env
 .env.test
 *:Zone.Identifier
+/run_logs/
+lightsail_logs_*/

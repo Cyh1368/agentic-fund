@@ -10,3 +10,9 @@ min_confidence: 0.55           # below this, do not trade
 # unless edge is large.
 coinflip_band: 0.05            # |price-0.50| < this is "coin-flip"
 coinflip_min_edge_multiple: 4.0
+# Directional (crypto/stock) trading: the model outputs P(asset is higher over
+# the horizon). We only go long when that probability clears the threshold, and
+# size by conviction. `directional_move_pct` is the assumed favourable move used
+# to translate conviction into an expected-$ edge for the edge-vs-cost gate.
+directional_buy_threshold: 0.55   # need P(up) above this to open a long
+directional_move_pct: 0.03        # assumed favourable move (~3%) at full conviction

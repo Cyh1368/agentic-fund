@@ -1,19 +1,29 @@
 # Per-venue configuration. mode: paper | live.
 # A venue only trades live if MODE=live AND mode: live AND its enable flag.
+#
+# `scan: true` means the discovery loop surfaces this venue's markets as trade
+# candidates. Alpaca (directional, Twitter+news driven), Kalshi and Polymarket
+# (event contracts) are all enabled for scanning.
 venues:
   alpaca:
     enabled: true
     mode: paper
+    scan: true
     instruments: ["crypto", "stocks"]
+    # Symbol universe the discovery loop prices each cycle. Crypto pairs use a
+    # slash (BTC/USD); bare tickers (AAPL) are treated as stocks.
+    symbols: ["BTC/USD", "ETH/USD", "SOL/USD"]
     fees:
       crypto_maker: 0.0015
       crypto_taker: 0.0025
   kalshi:
     enabled: true
     mode: paper        # uses demo env even when "live" here unless KALSHI_ENV=prod
+    scan: true
     instruments: ["event_contracts"]
   polymarket:
-    enabled: false
+    enabled: true
     mode: paper        # read-only by default
+    scan: true
     instruments: ["event_contracts"]
     read_only: true

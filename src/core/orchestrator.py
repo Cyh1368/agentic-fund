@@ -17,6 +17,7 @@ from ..agents.llm import BudgetExceeded
 from ..agents.research import ResearchAgent
 from ..agents.critic import CriticAgent
 from ..agents.execution import ExecutionAgent
+from ..agents.strategy import StrategyAgent
 from ..data.pipeline import (scan_candidates, fixture_quotes, fixture_outcomes,
                              fixture_arbitrage)
 from ..data.ingest import arbitrage as arb_ingest
@@ -40,10 +41,12 @@ class Orchestrator:
         self.research_agent = ResearchAgent(llm)
         self.critic_agent = CriticAgent(llm)
         self.execution_agent = ExecutionAgent(llm)
+        self.strategy_agent = StrategyAgent(llm)
         # Learning state, rebuilt from the DB each cycle (see _refresh_memory).
         # Build once on boot so a restarted agent immediately knows its history.
         self.memory = learning.build_memory(store)
         self.lessons = learning.lessons_text(self.memory)
+        self.strategy_lessons = learning.strategy_lessons_text(store)
         if self.halted or self.paused:
             store.emit_event("info", "heartbeat",
                              f"resumed from saved state: halted={self.halted} paused={self.paused}")
@@ -85,6 +88,21 @@ class Orchestrator:
                     self._set_paused(False)
                 elif kind == "halt":
                     self._set_halted(True)
+                elif kind == "set_strategy":
+                    # Operator's free-text strategy directive; steers the
+                    # StrategyAgent's market selection (and research framing).
+                    self.store.set_state("strategy_directive", payload.get("text", ""))
+                elif kind == "focus_market":
+                    # Operator asks the desk to look into a specific market; it
+                    # is forced into the next cycle's research, bypassing the
+                    # "unchanged" skip.
+                    sym = (payload.get("symbol") or "").strip()
+                    focus = self.store.get_state("strategy_focus", []) or []
+                    if sym and sym not in focus:
+                        focus.append(sym)
+                    self.store.set_state("strategy_focus", focus)
+                elif kind == "clear_focus":
+                    self.store.set_state("strategy_focus", [])
                 self.store.set_command_status(cmd["id"], "done")
                 self._record("command", kind,
                              reason=f"operator command '{kind}' (cmd {cmd['id']}, "
@@ -192,7 +210,13 @@ class Orchestrator:
         """Rebuild performance memory from the DB and cache it for the UI."""
         self.memory = learning.build_memory(self.store)
         self.lessons = learning.lessons_text(self.memory)
+        # Strategy-level self-learning: which high-level approaches (markets/
+        # categories) have actually made or lost money. Fed to the strategy
+        # agent (what to pursue) AND the research agents (so research is aimed
+        # where there's a proven edge).
+        self.strategy_lessons = learning.strategy_lessons_text(self.store)
         self.store.set_state("learning", self.memory.to_dict())
+        self.store.set_state("strategy_lessons", self.strategy_lessons)
 
     # ---------- audit trail ----------
     def _record(self, stage: str, action: str, *, symbol: str = "",
@@ -249,12 +273,22 @@ class Orchestrator:
             summary["state_path"].append(State.HALTED.value)
             return summary
 
+        # Execute any standing operator approvals BEFORE scanning. This is the
+        # authoritative path that turns an 'approve' into a (simulated or real)
+        # fill — it does not depend on the original candidate resurfacing in the
+        # scan, which previously meant an approved entry could sit forever.
+        self.process_approvals(summary)
+
         # SCAN — refresh live market data, then surface single-market
         # (mispricing) candidates plus cross-venue arbitrage. Social enrichment
         # is now done per-event, only when an event is (re)evaluated (cost).
+        # Operator focus markets are merged into the universe so a market the
+        # human asked about is priced and surfaced this cycle.
         self._social_calls_this_cycle = 0
+        self._focus = set(self.store.get_state("strategy_focus", []) or [])
         self._refresh_market_data()
-        candidates = self._scan_arbitrage() + scan_candidates(self.s)
+        candidates = self._scan_arbitrage() + scan_candidates(
+            self.s, focus_symbols=list(self._focus))
         summary["candidates"] = len(candidates)
         summary["arbitrage"] = sum(1 for c in candidates if c.kind == "arbitrage")
         self._record("scan", "surfaced",
@@ -265,6 +299,11 @@ class Orchestrator:
         if not candidates:
             self._snapshot()
             return summary
+
+        # STRATEGY — the portfolio-level agent decides which surfaced markets to
+        # research this cycle, steered by the operator directive. It only
+        # prioritises/filters; the operator's focus markets are always kept.
+        candidates = self._apply_strategy(candidates, summary)
 
         for cand in candidates:
             try:
@@ -282,6 +321,46 @@ class Orchestrator:
         self._snapshot()
         summary["state_path"].append(State.JOURNAL.value)
         return summary
+
+    def _apply_strategy(self, candidates, summary) -> list:
+        """Let the StrategyAgent prioritise/filter the universe per the operator
+        directive. Falls back to the unchanged list if there's no LLM/budget or
+        the agent errors. Operator focus markets are always retained."""
+        directive = self.store.get_state("strategy_directive", "") or ""
+        focus = self._focus
+        arb = [c for c in candidates if c.kind == "arbitrage"]  # never filtered
+        single = [c for c in candidates if c.kind != "arbitrage"]
+
+        if not single or not self.llm.available() or self.llm.budget_remaining() <= 0:
+            return candidates
+        try:
+            res = self.strategy_agent.run({
+                "universe": [{"symbol": c.symbol, "market": c.market, "kind": c.kind,
+                              "price": c.price, "catalyst": c.catalyst} for c in single],
+                "directive": directive, "focus": list(focus),
+                "portfolio": self._state_dict(),
+                "lessons": self.lessons,
+                "strategy_lessons": self.strategy_lessons})
+        except Exception as e:  # noqa: BLE001
+            self._record("strategy", "skipped", reason=f"strategy agent error: {e}",
+                         level="warning", kind="error")
+            return candidates
+
+        order = {s: i for i, s in enumerate(res.research)}
+        selected = [c for c in single if c.symbol in order or c.symbol in focus]
+        if not selected:  # never starve the loop; fall back to the full set
+            selected = single
+        # operator focus first, then the agent's ranking, then the rest
+        selected.sort(key=lambda c: (c.symbol not in focus, order.get(c.symbol, 1e9)))
+        dropped = [c.symbol for c in single if c not in selected]
+        self._record("strategy", "selected",
+                     reason=(f"research {len(selected)}/{len(single)}"
+                             + (f"; directive: {directive[:60]}" if directive else "")
+                             + (f"; {res.rationale[:80]}" if res.rationale else "")),
+                     detail={"directive": directive, "focus": list(focus),
+                             "research": [c.symbol for c in selected],
+                             "dropped": dropped, "rationale": res.rationale})
+        return arb + selected
 
     def _process_candidate(self, cand, summary) -> None:
         # Cross-venue arbitrage: a deterministic, model-free edge — no LLM.
@@ -315,6 +394,10 @@ class Orchestrator:
         info_hash = self._info_hash(cand)
         prior = self.store.get_tracked(cand.venue, cand.symbol)
         do_research, why = self._should_research(cand, prior, info_hash)
+        # An operator who explicitly asked to look into this market overrides the
+        # cost-saving "unchanged" skip, so it is researched this cycle.
+        if cand.symbol in getattr(self, "_focus", set()):
+            do_research, why = True, "operator focus market"
         self.store.track_seen(cand.venue, cand.symbol, cand.market, cand.price, info_hash)
         if not do_research:
             self._record("track", "unchanged", symbol=cand.symbol, reason=why,
@@ -330,8 +413,11 @@ class Orchestrator:
         # Only now (re-evaluating) do we spend on social enrichment.
         self._enrich_one(cand)
 
-        # RESEARCH — the agent sees its own track record AND its PRIOR view of
-        # this event, so it can reason about what CHANGED (the edge signal).
+        # RESEARCH — the agent sees its own global track record (lessons), the
+        # FULL lifecycle of THIS event (every observation, trade, and what
+        # happened after — what made or lost money), and the prior-cycle
+        # snapshot for quick change-detection. It is not limited to "what
+        # happened last time": it reasons over the whole arc.
         summary["state_path"].append(State.RESEARCH.value)
         prior_view = None
         if prior and prior.get("last_research_ts"):
@@ -341,8 +427,10 @@ class Orchestrator:
                           "prior_decision": prior.get("last_decision"),
                           "prior_decision_reason": prior.get("last_reason"),
                           "last_seen": prior.get("last_research_ts")}
+        history = learning.event_history(self.store, cand.venue, cand.symbol)
         research = self.research_agent.run({"candidate": cand, "lessons": self.lessons,
-                                            "prior": prior_view})
+                                            "strategy_lessons": self.strategy_lessons,
+                                            "prior": prior_view, "history": history})
         self._record("research", "estimated", symbol=cand.symbol,
                      reason=f"prob={research.prob_estimate:.2f} conf={research.confidence:.2f}"
                             + (f" (was {prior_view['prior_prob_estimate']:.2f})"
@@ -478,6 +566,50 @@ class Orchestrator:
         summary["state_path"].append(State.EXECUTE.value)
         self._execute(intent, summary)
 
+    def process_approvals(self, summary) -> None:
+        """Act on operator-approved entries, independent of the scan pipeline.
+
+        For each approval the operator cleared, reconstruct the stored intent
+        and execute it once (deterministic idempotency key per approval), then
+        mark it 'consumed'. Single-market entries are executed here; arbitrage
+        approvals (side='arbitrage') still flow through the scan path that has
+        the live legs, so we leave those for _process_arbitrage.
+        """
+        for ap in self.store.approved_approvals():
+            try:
+                data = json.loads(ap["intent_json"])
+            except Exception as e:  # noqa: BLE001
+                self._record("gate", "approval_unparseable",
+                             reason=f"approval {ap['id']} intent unreadable: {e}",
+                             level="warning", kind="error")
+                self.store.set_approval_status(ap["id"], "consumed")
+                continue
+
+            if data.get("side") == "arbitrage" or "venue" not in data:
+                continue  # handled by the arbitrage scan path
+
+            data["idempotency_key"] = f"approval-{ap['id']}"
+            try:
+                intent = Intent(**{k: v for k, v in data.items()
+                                   if k in Intent.model_fields})
+            except Exception as e:  # noqa: BLE001
+                self._record("gate", "approval_invalid", symbol=data.get("symbol", ""),
+                             reason=f"approval {ap['id']} not a valid intent: {e}",
+                             level="warning", kind="error")
+                self.store.set_approval_status(ap["id"], "consumed")
+                continue
+
+            self._record("gate", "human_approved", symbol=intent.symbol,
+                         thesis_id=intent.thesis_id,
+                         reason=f"operator approved (approval {ap['id']}); executing",
+                         detail={"approval_id": ap["id"]})
+            summary["state_path"].append(State.EXECUTE.value)
+            self._execute(intent, summary)
+            # One approval, one entry — consume it whether the fill succeeded,
+            # was rejected, or was surfaced for manual placement, so we never
+            # re-execute the same standing decision.
+            self.store.set_approval_status(ap["id"], "consumed")
+
     def _human_gate(self, symbol, thesis_id, intent_json, request_reason, summary) -> bool:
         """Standing-decision approval gate shared by single-market and arbitrage
         trades. Returns True if cleared to execute now, False to skip this cycle.
@@ -568,8 +700,15 @@ class Orchestrator:
                              "sample": cand.social[:3]})
 
     def _twitter_query(self, cand) -> str:
-        """Build a narrow query from the market's salient keywords."""
+        """Build a narrow query from the market's salient keywords.
+
+        For directional crypto/stock candidates, lead with the ticker cashtag
+        (e.g. $BTC) plus the asset name so we capture the real-time sentiment
+        that drives short-term moves."""
         toks = [t for t in _tokens(cand.market) if not t.isdigit()]
+        if getattr(cand, "kind", "event_contract") in ("crypto", "stock"):
+            base = cand.symbol.split("/")[0].upper()
+            return (f"${base} " + " ".join(toks[:3])).strip()
         return " ".join(toks[:5])
 
     # ---------- event change-detection ----------
@@ -585,10 +724,14 @@ class Orchestrator:
         Re-research only on a *change* or staleness; otherwise just update memory."""
         if prior is None or prior.get("last_research_ts") is None:
             return True, "new event"
-        moved = abs(cand.price - (prior.get("last_price") or 0.0))
-        if moved >= self.s.track_price_delta:
-            return True, (f"price moved {prior['last_price']:.3f}->{cand.price:.3f} "
-                          f"(Δ{moved:.3f} ≥ {self.s.track_price_delta})")
+        # Relative move: a fixed absolute delta is meaningless across a $60k spot
+        # price and a 0..1 contract, so we trigger on a percentage move instead.
+        last = prior.get("last_price") or 0.0
+        moved = abs(cand.price - last)
+        moved_frac = (moved / last) if last else 1.0
+        if moved_frac >= self.s.track_price_delta:
+            return True, (f"price moved {last:.4f}->{cand.price:.4f} "
+                          f"(Δ{moved_frac:.2%} ≥ {self.s.track_price_delta:.2%})")
         if info_hash != (prior.get("last_info_hash") or ""):
             return True, "new information (news changed)"
         try:
@@ -601,7 +744,7 @@ class Orchestrator:
             age_h = 1e9
         if age_h >= self.s.track_revalidate_hours:
             return True, f"stale ({age_h:.1f}h ≥ {self.s.track_revalidate_hours}h since last view)"
-        return False, (f"unchanged (price {cand.price:.3f}, Δ{moved:.3f}; "
+        return False, (f"unchanged (price {cand.price:.4f}, Δ{moved_frac:.2%}; "
                        f"last researched {age_h:.1f}h ago)")
 
     # ---------- cross-venue arbitrage ----------
@@ -732,15 +875,6 @@ class Orchestrator:
         return not self.s.venues.get("venues", {}).get(venue, {}).get("read_only", False)
 
     def _execute(self, intent: Intent, summary) -> None:
-        if not self._executable(intent.venue):
-            self._record("execute", "manual_execution_required", symbol=intent.symbol,
-                         thesis_id=intent.thesis_id,
-                         reason=f"{intent.venue} is read-only; place {intent.side} "
-                                f"{intent.qty} @ {intent.limit_price:.3f} manually",
-                         detail={"venue": intent.venue, "qty": intent.qty,
-                                 "limit_price": intent.limit_price},
-                         level="warning", kind="approval_request")
-            return
         adapter = self.venues.get(intent.venue)
         if adapter is None:
             self._record("execute", "no_adapter", symbol=intent.symbol,
@@ -775,7 +909,21 @@ class Orchestrator:
                              "time_in_force": params.time_in_force, "post_only": params.post_only,
                              "qty": intent.qty})
 
-        result = adapter.place_order(intent, idem)
+        try:
+            result = adapter.place_order(intent, idem)
+        except Exception as e:  # noqa: BLE001
+            # The venue can't auto-execute this order right now (e.g. a
+            # read-only venue in live mode). Surface it for manual placement
+            # instead of crashing the cycle. In paper mode read-only venues
+            # simulate, so this path is only hit for genuine live gaps.
+            self._record("execute", "manual_execution_required", symbol=intent.symbol,
+                         thesis_id=intent.thesis_id,
+                         reason=f"{intent.venue} cannot auto-execute ({e}); place "
+                                f"{intent.side} {intent.qty} @ {intent.limit_price:.3f} manually",
+                         detail={"venue": intent.venue, "qty": intent.qty,
+                                 "limit_price": intent.limit_price},
+                         level="warning", kind="approval_request")
+            return
         if result.status == "filled":
             self.store.record_trade(result, intent.thesis_id)
             self.store.upsert_position(result.venue, result.symbol, result.side,

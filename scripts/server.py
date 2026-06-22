@@ -23,11 +23,15 @@ from flask import Flask, jsonify, request
 
 from config.settings import load_settings
 from src.data.store import Store
+from src.agents.llm import LLMClient, BudgetExceeded
+from src.journal.explain import explain_thesis
 
 app = Flask(__name__)
 STORE: Store = None  # set in main()
+LLM: LLMClient = None  # set in main(); generates decision narratives on demand
 
-VALID_COMMANDS = {"pause", "resume", "halt", "flatten_request", "settle"}
+VALID_COMMANDS = {"pause", "resume", "halt", "flatten_request", "settle",
+                  "set_strategy", "focus_market", "clear_focus"}
 
 PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -60,6 +64,10 @@ PAGE = """<!doctype html>
   .reject  { color:#f85149; border-color:#f85149!important; }
   .muted { color:#6e7681; }
   select { background:#21262d; color:#c9d1d9; border:1px solid #30363d; border-radius:5px; }
+  #theses td:last-child { white-space:normal; max-width:560px; }
+  .why { color:#adbac7; }
+  .explain-btn { font:inherit; cursor:pointer; border:1px solid #30363d;
+           background:#21262d; color:#58a6ff; padding:2px 8px; border-radius:5px; }
 </style></head>
 <body>
 <header>
@@ -85,6 +93,22 @@ PAGE = """<!doctype html>
       <input id="settle_sym" placeholder="symbol" style="background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:5px;padding:2px 6px">
       <button class="approve" onclick="settle(1)">resolved YES</button>
       <button class="reject" onclick="settle(0)">resolved NO</button></div>
+  </section>
+  <section class="wide">
+    <h2>Strategy — steer which markets the desk looks into</h2>
+    <div>Directive (the strategy lead follows this when picking markets):</div>
+    <textarea id="directive" rows="2" style="width:100%;background:#21262d;color:#c9d1d9;
+      border:1px solid #30363d;border-radius:5px;padding:5px;margin:4px 0"
+      oninput="dirDirty=true"
+      placeholder="e.g. focus on large-cap crypto with fresh catalysts; avoid memecoins"></textarea>
+    <button class="approve" onclick="saveDirective()">save directive</button>
+    <span id="dirstatus" class="muted"></span>
+    <div style="margin-top:10px">Look into a specific market next cycle:
+      <input id="focus_sym" placeholder="symbol e.g. DOGE/USD" style="background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:5px;padding:2px 6px">
+      <button class="approve" onclick="addFocus()">add to focus</button>
+      <button class="reject" onclick="cmd('clear_focus')">clear focus</button>
+      <div style="margin-top:4px">current focus: <span id="focuslist" class="muted">none</span></div>
+    </div>
   </section>
   <section class="wide">
     <h2>Pending approvals (your decision)</h2>
@@ -116,9 +140,9 @@ PAGE = """<!doctype html>
   <section><h2>Recent trades</h2>
     <table><thead><tr><th>ts</th><th>symbol</th><th>side</th><th>qty</th>
       <th>price</th><th>fee</th></tr></thead><tbody id="trades"></tbody></table></section>
-  <section class="wide"><h2>Recent theses</h2>
+  <section class="wide"><h2>Recent theses — with plain-English "why" (LLM)</h2>
     <table><thead><tr><th>id</th><th>ts</th><th>market</th><th>agent</th>
-      <th>prob</th><th>conf</th><th>verdict</th></tr></thead>
+      <th>prob</th><th>conf</th><th>verdict</th><th>why</th></tr></thead>
       <tbody id="theses"></tbody></table></section>
 </main>
 <script>
@@ -134,6 +158,17 @@ async function cmd(kind){
 async function decide(id, decision){
   await fetch('/api/approval',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({id,decision})}); refresh(); }
+let dirDirty=false;
+async function saveDirective(){
+  const text=$('directive').value;
+  await fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({kind:'set_strategy',payload:{text}})});
+  dirDirty=false; $('dirstatus').textContent=' saved — applies next cycle'; refresh(); }
+async function addFocus(){
+  const symbol=$('focus_sym').value.trim(); if(!symbol)return;
+  await fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({kind:'focus_market',payload:{symbol}})});
+  $('focus_sym').value=''; refresh(); }
 async function settle(outcome){
   const symbol=$('settle_sym').value.trim(); if(!symbol)return;
   await fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -162,6 +197,11 @@ async function refresh(){
       '</b> '+(m.conf_multiplier<1||m.edge_haircut<1?'<span class="lvl-warning">(being more cautious)</span>':'<span class="lvl-info">(neutral)</span>');
   } else { $('learning').textContent='no resolved history yet'; }
 
+  if(!dirDirty && document.activeElement!==$('directive'))
+    $('directive').value = d.strategy_directive || '';
+  $('focuslist').textContent = (d.strategy_focus && d.strategy_focus.length)
+    ? d.strategy_focus.join(', ') : 'none';
+
   rows('approvals', d.approvals, r=>{const i=r.intent||{};return [r.id,
     esc(i.symbol), esc(i.side), i.qty, i.limit_price,
     i.notional!=null?(+i.notional).toFixed(2):'', i.confidence!=null?(+i.confidence).toFixed(2):'',
@@ -181,7 +221,22 @@ async function refresh(){
   rows('trades', d.trades, r=>[esc(r.executed_at),esc(r.symbol),esc(r.side),
     r.qty,(+r.price).toFixed(3),(+r.fee).toFixed(3)]);
   rows('theses', d.theses, r=>[r.id,esc(r.created_at),esc(r.market),esc(r.agent),
-    (+r.prob_estimate).toFixed(2),(+r.confidence).toFixed(2),esc(r.critic_verdict)]);
+    (+r.prob_estimate).toFixed(2),(+r.confidence).toFixed(2),esc(r.critic_verdict),
+    whyCell(r, d.llm_available)]);
+}
+
+function whyCell(r, llmOk){
+  if(r.explanation) return '<span class="why" id="exp-'+r.id+'">'+esc(r.explanation)+'</span>'+
+    ' <button class="explain-btn" title="regenerate" onclick="explain('+r.id+',true)">↻</button>';
+  if(!llmOk) return '<span class="muted">LLM off</span>';
+  return '<button class="explain-btn" id="exp-'+r.id+'" onclick="explain('+r.id+')">explain</button>';
+}
+async function explain(id, force){
+  const el=$('exp-'+id); if(el) el.outerHTML='<span class="why" id="exp-'+id+'">generating…</span>';
+  const r=await fetch('/api/explain',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({thesis_id:id, force:!!force})});
+  const d=await r.json(); const e=$('exp-'+id);
+  if(e) e.textContent = d.summary || d.error || 'failed';
 }
 refresh(); setInterval(refresh, 3000);
 </script>
@@ -208,13 +263,20 @@ def api_state():
         approvals.append(a)
     hb = [e for e in events if e["kind"] == "heartbeat"]
     symbol = request.args.get("symbol") or None
+    theses = STORE.recent_theses()
+    for t in theses:  # attach any already-generated narrative (no LLM call here)
+        ex = STORE.get_explanation(t["id"])
+        t["explanation"] = ex["text"] if ex else None
     return jsonify({
         "pnl": STORE.latest_pnl(),
         "positions": STORE.open_positions(),
         "trades": STORE.recent_trades(),
-        "theses": STORE.recent_theses(),
+        "theses": theses,
+        "llm_available": bool(LLM and LLM.available()),
         "events": events,
         "learning": STORE.get_state("learning"),
+        "strategy_directive": STORE.get_state("strategy_directive", "") or "",
+        "strategy_focus": STORE.get_state("strategy_focus", []) or [],
         "decisions": STORE.recent_decisions(limit=300, symbol=symbol),
         "approvals": approvals,
         "spend": STORE.llm_spend_today(),
@@ -237,6 +299,26 @@ def api_decisions_csv():
         w.writerow({k: r.get(k, "") for k in cols})
     return Response(buf.getvalue(), mimetype="text/csv",
                     headers={"Content-Disposition": "attachment; filename=decision_trail.csv"})
+
+
+@app.route("/api/explain", methods=["POST"])
+def api_explain():
+    """Generate (or return cached) a plain-English narrative of a thesis's
+    decision, using the LLM on this display server."""
+    body = request.get_json(force=True) or {}
+    tid = body.get("thesis_id")
+    if tid is None:
+        return jsonify({"error": "thesis_id required"}), 400
+    if LLM is None or not LLM.available():
+        return jsonify({"error": "LLM unavailable on dashboard "
+                                 "(set OPENROUTER_API_KEY)"}), 503
+    try:
+        res = explain_thesis(STORE, LLM, int(tid), force=bool(body.get("force")))
+    except BudgetExceeded as e:
+        return jsonify({"error": f"LLM budget exhausted: {e}"}), 429
+    except Exception as e:  # noqa: BLE001
+        return jsonify({"error": str(e)}), 500
+    return jsonify(res)
 
 
 @app.route("/api/command", methods=["POST"])
@@ -271,9 +353,12 @@ def main():
     ap.add_argument("--port", type=int, default=8099)
     args = ap.parse_args()
 
+    global LLM
     s = load_settings()
     STORE = Store(s.db_path)
     STORE.init_db()
+    LLM = LLMClient(s, STORE)
+    print(f"LLM explanations: {'enabled' if LLM.available() else 'disabled (no OPENROUTER_API_KEY)'}")
     print(f"Dashboard on http://{args.host}:{args.port}  (db={s.db_path})")
     app.run(host=args.host, port=args.port, debug=False)
 

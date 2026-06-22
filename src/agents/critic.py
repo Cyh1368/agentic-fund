@@ -18,15 +18,26 @@ class CriticAgent(BaseAgent):
         "thesis survives scrutiny, 'weaken' if it needs a lower probability, "
         "'reject' if the edge is illusory or already priced. If you would adjust "
         "the probability, give adjusted_prob. Set is_already_priced=true when the "
-        "market price already reflects the cited evidence."
+        "market price already reflects the cited evidence.\n"
+        "For DIRECTIONAL crypto/stock theses (prob_estimate = P(price rises over "
+        "a few hours), 0.5 = no edge): be especially harsh on sentiment-only "
+        "calls. Twitter sentiment is noisy, often manipulated (shills, bots, "
+        "coordinated pumps) and frequently lagging the move. Reject or weaken "
+        "toward 0.5 when the call rests on hype, thin/mixed chatter, or sentiment "
+        "that already moved the price. Only support a confident directional view "
+        "when the signal is fresh, one-sided, credible, and not yet reflected."
     )
 
     def build_messages(self, context):
         cand = context["candidate"]
         research = context["research"]
+        directional = getattr(cand, "kind", "event_contract") in ("crypto", "stock")
         payload = {
             "market": cand.market,
-            "market_price": cand.price,
+            "kind": getattr(cand, "kind", "event_contract"),
+            "thesis_type": "directional_price" if directional else "event_resolution",
+            ("spot_price" if directional else "market_price"): cand.price,
+            "recent_tweets": cand.social,
             "research_prob_estimate": research.prob_estimate,
             "research_confidence": research.confidence,
             "research_rationale": research.rationale,

@@ -67,6 +67,11 @@ def size(prob: float, price: float, confidence: float, equity: float,
     if confidence < min_conf:
         return SizeResult(0.0, f"confidence {confidence:.2f} < min {min_conf}", 0.0, 0.0)
 
+    # Directional crypto/stock trades: `prob` is P(asset is higher over the
+    # horizon) and `price` is the spot price. Size a long by conviction.
+    if kind != "event_contract":
+        return _size_directional(prob, price, equity, risk, fees)
+
     # Coin-flip guard for event contracts.
     band = risk.get("coinflip_band", 0.05)
     is_coinflip = kind == "event_contract" and abs(price - 0.5) < band
@@ -104,6 +109,47 @@ def size(prob: float, price: float, confidence: float, equity: float,
     if edge <= 0:
         return SizeResult(0.0, "non-positive edge", edge, cost)
 
+    return SizeResult(float(qty), "ok", edge, cost)
+
+
+def _size_directional(prob: float, spot: float, equity: float,
+                      risk: dict, fees: dict) -> SizeResult:
+    """Size a long crypto/stock position from a directional probability.
+
+    `prob` = P(asset is higher over the horizon). We only go long when prob
+    clears the buy threshold, then map conviction to a bankroll fraction via
+    Kelly on the equivalent even-money (price 0.5) bet, cap by max_position_pct,
+    and convert dollars to units at spot. Expected edge uses an assumed
+    favourable move scaled by conviction; it must clear the cost gate.
+    """
+    threshold = risk.get("directional_buy_threshold", 0.55)
+    if prob < threshold:
+        return SizeResult(0.0, f"P(up) {prob:.2f} < buy threshold {threshold}", 0.0, 0.0)
+    if spot <= 0:
+        return SizeResult(0.0, "no spot price", 0.0, 0.0)
+
+    kf = risk.get("kelly_fraction", 0.25)
+    frac = fractional_kelly(prob, 0.5, kf)  # conviction -> bankroll fraction
+    if frac <= 0:
+        return SizeResult(0.0, "no positive directional edge", 0.0, 0.0)
+
+    max_pct = risk.get("max_position_pct", 0.35)
+    dollar_cap = min(frac, max_pct) * equity
+    qty = dollar_cap / spot
+    if qty <= 0:
+        return SizeResult(0.0, "size rounds to zero under caps", 0.0, 0.0)
+
+    notional = qty * spot
+    move_pct = risk.get("directional_move_pct", 0.03)
+    # Expected favourable $ move: conviction (prob-0.5)*2 in [0,1] x assumed move.
+    edge = (prob - 0.5) * 2 * move_pct * notional
+    cost = round_trip_cost(spot, qty, "crypto", fees)
+
+    mult = risk.get("min_edge_multiple", 2.0)
+    if cost > 0 and edge < mult * cost:
+        return SizeResult(0.0, f"edge {edge:.4f} < {mult}x cost {cost:.4f}", edge, cost)
+    if edge <= 0:
+        return SizeResult(0.0, "non-positive edge", edge, cost)
     return SizeResult(float(qty), "ok", edge, cost)
 
 
