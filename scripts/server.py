@@ -78,9 +78,10 @@ PAGE = """<!doctype html>
   <span class="stat">LLM spend <b id="spend">—</b></span>
   <span class="stat">Twitter <b id="twspend">—</b></span>
   <span class="stat">heartbeat <b id="hb">—</b></span>
+  <span class="stat" id="statebadge"></span>
   <span class="controls" style="margin-left:auto">
     <button onclick="cmd('pause')">Pause</button>
-    <button onclick="cmd('resume')">Resume</button>
+    <button class="approve" title="clears pause AND the kill-switch halt" onclick="cmd('resume')">Resume / clear halt</button>
     <button onclick="cmd('flatten_request')">Flatten</button>
     <button class="halt" onclick="if(confirm('HALT all trading?'))cmd('halt')">HALT</button>
   </span>
@@ -209,6 +210,9 @@ async function refresh(){
   $('spend').textContent  = '$'+(+d.spend.cost_usd).toFixed(5);
   $('twspend').textContent= d.twitter_spend? ('$'+(+d.twitter_spend.cost_usd).toFixed(4)+' / '+d.twitter_spend.reads+' reads'):'—';
   $('hb').textContent     = d.heartbeat || '—';
+  $('statebadge').innerHTML = d.halted
+    ? '<b class="lvl-critical">⛔ HALTED (kill-switch)</b>'
+    : (d.paused ? '<b class="lvl-warning">⏸ paused</b>' : '<b class="lvl-info">● running</b>');
 
   const m = d.learning;
   if(m && (m.n_resolved||m.n_pnl)){
@@ -330,6 +334,8 @@ def api_state():
         "theses": theses,
         "titles": _title_map(),
         "llm_available": bool(LLM and LLM.available()),
+        "halted": bool(STORE.get_state("halted", False)),
+        "paused": bool(STORE.get_state("paused", False)),
         "events": events,
         "learning": STORE.get_state("learning"),
         "strategy_directive": STORE.get_state("strategy_directive", "") or "",

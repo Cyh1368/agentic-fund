@@ -91,8 +91,14 @@ class Orchestrator:
                 if kind == "pause":
                     self._set_paused(True)
                 elif kind == "resume":
+                    # Resume clears BOTH pause and the kill-switch halt. If the
+                    # halt came from a reconciliation mismatch, the reconcile
+                    # step later this cycle will simply re-halt while positions
+                    # still disagree — so clearing here is safe.
                     self._set_paused(False)
-                elif kind == "halt":
+                    if self.halted:
+                        self._set_halted(False)
+                elif kind in ("halt", "kill"):
                     self._set_halted(True)
                 elif kind == "set_strategy":
                     # Operator's free-text strategy directive; steers the
@@ -974,13 +980,16 @@ class Orchestrator:
         self.store.snapshot_pnl(equity, self.store.realized_pnl_today(),
                                 unrealized, self.store.fees_today())
 
-    def run_loop(self, max_iters: int | None = None, interval: float = 1800.0) -> None:
+    def run_loop(self, max_iters: int | None = None, interval: float = 1800.0,
+                 halt_poll: float = 60.0) -> None:
         i = 0
         while True:
             self.run_cycle()
             i += 1
             if max_iters is not None and i >= max_iters:
                 break
-            if self.halted:
-                break
-            time.sleep(interval)
+            # When halted we used to exit, which made the process supervisor
+            # (pm2) restart it in a tight loop. Instead stay alive and idle,
+            # polling faster so an operator 'resume' is picked up promptly
+            # (process_commands at the top of run_cycle clears the halt).
+            time.sleep(min(interval, halt_poll) if self.halted else interval)
