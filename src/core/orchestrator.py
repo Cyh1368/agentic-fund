@@ -42,11 +42,17 @@ class Orchestrator:
         self.critic_agent = CriticAgent(llm)
         self.execution_agent = ExecutionAgent(llm)
         self.strategy_agent = StrategyAgent(llm)
+        # Capture the exact prompt each agent is given so it can be inspected
+        # from the dashboard at any time.
+        for ag in (self.research_agent, self.critic_agent,
+                   self.execution_agent, self.strategy_agent):
+            ag.recorder = self._capture_agent_context
         # Learning state, rebuilt from the DB each cycle (see _refresh_memory).
         # Build once on boot so a restarted agent immediately knows its history.
         self.memory = learning.build_memory(store)
         self.lessons = learning.lessons_text(self.memory)
         self.strategy_lessons = learning.strategy_lessons_text(store)
+        self.operator_lessons = learning.operator_rejection_lessons(store)
         if self.halted or self.paused:
             store.emit_event("info", "heartbeat",
                              f"resumed from saved state: halted={self.halted} paused={self.paused}")
@@ -215,8 +221,12 @@ class Orchestrator:
         # agent (what to pursue) AND the research agents (so research is aimed
         # where there's a proven edge).
         self.strategy_lessons = learning.strategy_lessons_text(self.store)
+        # What the operator won't accept (learned from rejected approvals), so
+        # the agents stop proposing the same kind of trade.
+        self.operator_lessons = learning.operator_rejection_lessons(self.store)
         self.store.set_state("learning", self.memory.to_dict())
         self.store.set_state("strategy_lessons", self.strategy_lessons)
+        self.store.set_state("operator_lessons", self.operator_lessons)
 
     # ---------- audit trail ----------
     def _record(self, stage: str, action: str, *, symbol: str = "",
@@ -232,6 +242,22 @@ class Orchestrator:
         if reason:
             msg += f" — {reason}"
         self.store.emit_event(level, kind, msg)
+
+    def _capture_agent_context(self, agent_name, messages, context) -> None:
+        """Persist the exact prompt an agent was handed, tagged with the cycle
+        and (where applicable) the symbol/thesis it concerns."""
+        symbol, thesis_id = "", None
+        cand = context.get("candidate")
+        intent = context.get("intent")
+        if cand is not None:
+            symbol = getattr(cand, "symbol", "")
+        elif intent is not None:
+            symbol = getattr(intent, "symbol", "")
+            thesis_id = getattr(intent, "thesis_id", None)
+        elif context.get("universe") is not None:
+            symbol = "*"  # strategy agent reasons over the whole universe
+        self.store.log_agent_context(agent_name, messages, symbol=symbol,
+                                     thesis_id=thesis_id, cycle=self._cycle)
 
     # ---------- the cycle ----------
     def run_cycle(self) -> dict:
@@ -340,7 +366,8 @@ class Orchestrator:
                 "directive": directive, "focus": list(focus),
                 "portfolio": self._state_dict(),
                 "lessons": self.lessons,
-                "strategy_lessons": self.strategy_lessons})
+                "strategy_lessons": self.strategy_lessons,
+                "operator_lessons": self.operator_lessons})
         except Exception as e:  # noqa: BLE001
             self._record("strategy", "skipped", reason=f"strategy agent error: {e}",
                          level="warning", kind="error")
@@ -430,6 +457,7 @@ class Orchestrator:
         history = learning.event_history(self.store, cand.venue, cand.symbol)
         research = self.research_agent.run({"candidate": cand, "lessons": self.lessons,
                                             "strategy_lessons": self.strategy_lessons,
+                                            "operator_lessons": self.operator_lessons,
                                             "prior": prior_view, "history": history})
         self._record("research", "estimated", symbol=cand.symbol,
                      reason=f"prob={research.prob_estimate:.2f} conf={research.confidence:.2f}"

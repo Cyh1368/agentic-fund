@@ -111,6 +111,19 @@ PAGE = """<!doctype html>
     </div>
   </section>
   <section class="wide">
+    <h2>Agent context — the exact prompt each agent was given
+      <select id="agentfilter" onchange="refresh()">
+        <option value="">all agents</option><option>strategy</option>
+        <option>research</option><option>critic</option><option>execution</option></select></h2>
+    <div style="display:flex;gap:12px">
+      <div class="log" style="flex:0 0 340px;max-height:300px">
+        <table><thead><tr><th>ts</th><th>agent</th><th>symbol</th><th></th></tr></thead>
+        <tbody id="agentctx"></tbody></table></div>
+      <pre id="ctxview" style="flex:1;margin:0;max-height:300px;overflow:auto;background:#0d1117;
+        border:1px solid #30363d;border-radius:6px;padding:8px;white-space:pre-wrap;color:#adbac7">select an agent invocation to view its full context →</pre>
+    </div>
+  </section>
+  <section class="wide">
     <h2>Pending approvals (your decision)</h2>
     <table><thead><tr><th>id</th><th>symbol</th><th>side</th><th>qty</th>
       <th>limit</th><th>notional</th><th>conf</th><th>edge</th><th></th></tr></thead>
@@ -156,8 +169,11 @@ async function cmd(kind){
   await fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({kind})}); refresh(); }
 async function decide(id, decision){
+  let reason=null;
+  if(decision==='rejected')  // capture WHY so the agents learn what you won't accept
+    reason=prompt('Why reject? (optional — helps the bot stop proposing similar trades)')||'';
   await fetch('/api/approval',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({id,decision})}); refresh(); }
+    body:JSON.stringify({id,decision,reason})}); refresh(); }
 let dirDirty=false;
 async function saveDirective(){
   const text=$('directive').value;
@@ -169,6 +185,14 @@ async function addFocus(){
   await fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({kind:'focus_market',payload:{symbol}})});
   $('focus_sym').value=''; refresh(); }
+async function viewCtx(id){
+  const v=$('ctxview'); v.textContent='loading…';
+  const d=await (await fetch('/api/agent_context?id='+id)).json();
+  if(d.error){ v.textContent=d.error; return; }
+  const hdr='agent: '+d.agent+'   symbol: '+(d.symbol||'-')+'   cycle: '+d.cycle+'   '+d.ts+'\\n'+
+            '─'.repeat(60)+'\\n';
+  const body=(d.messages||[]).map(m=>'['+m.role.toUpperCase()+']\\n'+m.content).join('\\n\\n'+'─'.repeat(60)+'\\n');
+  v.textContent=hdr+body; }
 async function settle(outcome){
   const symbol=$('settle_sym').value.trim(); if(!symbol)return;
   await fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -202,8 +226,12 @@ async function refresh(){
   $('focuslist').textContent = (d.strategy_focus && d.strategy_focus.length)
     ? d.strategy_focus.join(', ') : 'none';
 
+  const titles = d.titles || {};
+  // readable title for a symbol, with the raw symbol kept as a hover tooltip
+  const T = sym => '<span title="'+esc(sym)+'">'+esc(titles[sym]||sym)+'</span>';
+
   rows('approvals', d.approvals, r=>{const i=r.intent||{};return [r.id,
-    esc(i.symbol), esc(i.side), i.qty, i.limit_price,
+    T(i.symbol), esc(i.side), i.qty, i.limit_price,
     i.notional!=null?(+i.notional).toFixed(2):'', i.confidence!=null?(+i.confidence).toFixed(2):'',
     i.edge!=null?(+i.edge).toFixed(3):'',
     '<button class="approve" onclick="decide('+r.id+',\\'approved\\')">approve</button> '+
@@ -211,14 +239,18 @@ async function refresh(){
   rows('decisions', d.decisions, r=>{
     let det=''; try{det=JSON.stringify(JSON.parse(r.detail_json));}catch(e){det=r.detail_json||'';}
     return [r.id, esc(r.ts), esc(r.cycle), esc(r.stage),
-      '<b>'+esc(r.action)+'</b>', esc(r.symbol), esc(r.reason),
+      '<b>'+esc(r.action)+'</b>', r.symbol?T(r.symbol):'', esc(r.reason),
       '<span class="muted" title="'+esc(det)+'">'+esc(det.slice(0,80))+'</span>'];});
   rows('events', d.events, r=>[r.id, esc(r.ts),
     '<span class="lvl-'+r.level+'">'+r.level+'</span>',
     '<span class="kind">'+esc(r.kind)+'</span>', esc(r.message)]);
-  rows('positions', d.positions, r=>[esc(r.venue),esc(r.symbol),esc(r.side),
+  const af=$('agentfilter').value;
+  const acx=(d.agent_contexts||[]).filter(r=>!af||r.agent===af);
+  rows('agentctx', acx, r=>[esc((r.ts||'').slice(11)), '<b>'+esc(r.agent)+'</b>',
+    esc(r.symbol||''), '<button class="explain-btn" onclick="viewCtx('+r.id+')">view</button>']);
+  rows('positions', d.positions, r=>[esc(r.venue),T(r.symbol),esc(r.side),
     r.qty,(+r.avg_price).toFixed(3),(+r.unrealized_pnl).toFixed(2)]);
-  rows('trades', d.trades, r=>[esc(r.executed_at),esc(r.symbol),esc(r.side),
+  rows('trades', d.trades, r=>[esc(r.executed_at),T(r.symbol),esc(r.side),
     r.qty,(+r.price).toFixed(3),(+r.fee).toFixed(3)]);
   rows('theses', d.theses, r=>[r.id,esc(r.created_at),esc(r.market),esc(r.agent),
     (+r.prob_estimate).toFixed(2),(+r.confidence).toFixed(2),esc(r.critic_verdict),
@@ -248,6 +280,30 @@ def index():
     return PAGE
 
 
+def _clean_title(symbol: str, market: str) -> str:
+    """Human-readable label for a symbol. Alpaca assets -> the asset name
+    (e.g. 'Bitcoin (BTC/USD)'); event contracts (Polymarket/Kalshi) -> the
+    contract's question/title. Falls back to the raw symbol."""
+    m = (market or "").strip()
+    if not m:
+        return symbol
+    if " — direction" in m:           # Alpaca directional asset
+        return m.split(" — ")[0].strip() or symbol
+    return m                           # event-contract question/title
+
+
+def _title_map() -> dict:
+    """symbol -> human-readable title, sourced from tracked markets."""
+    out = {}
+    try:
+        for t in STORE.tracked_events():
+            if t.get("symbol"):
+                out[t["symbol"]] = _clean_title(t["symbol"], t.get("market"))
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
 @app.route("/api/state")
 def api_state():
     level = request.args.get("level") or None
@@ -272,11 +328,13 @@ def api_state():
         "positions": STORE.open_positions(),
         "trades": STORE.recent_trades(),
         "theses": theses,
+        "titles": _title_map(),
         "llm_available": bool(LLM and LLM.available()),
         "events": events,
         "learning": STORE.get_state("learning"),
         "strategy_directive": STORE.get_state("strategy_directive", "") or "",
         "strategy_focus": STORE.get_state("strategy_focus", []) or [],
+        "agent_contexts": STORE.recent_agent_contexts(limit=60),
         "decisions": STORE.recent_decisions(limit=300, symbol=symbol),
         "approvals": approvals,
         "spend": STORE.llm_spend_today(),
@@ -333,6 +391,19 @@ def api_command():
     return jsonify({"ok": True, "command_id": cmd_id})
 
 
+@app.route("/api/agent_context")
+def api_agent_context():
+    """Full prompt/context for one agent invocation (system + user messages)."""
+    try:
+        ctx_id = int(request.args.get("id", ""))
+    except ValueError:
+        return jsonify({"error": "id required"}), 400
+    ctx = STORE.get_agent_context(ctx_id)
+    if not ctx:
+        return jsonify({"error": f"no context {ctx_id}"}), 404
+    return jsonify(ctx)
+
+
 @app.route("/api/approval", methods=["POST"])
 def api_approval():
     body = request.get_json(force=True) or {}
@@ -341,8 +412,10 @@ def api_approval():
         return jsonify({"error": "decision must be approved|rejected"}), 400
     if not STORE.get_approval(aid):
         return jsonify({"error": f"no approval {aid}"}), 404
-    STORE.set_approval_status(aid, decision)
-    STORE.emit_event("info", "approval_decision", f"dashboard {decision} approval {aid}")
+    reason = (body.get("reason") or "").strip() or None
+    STORE.set_approval_status(aid, decision, reason=reason)
+    msg = f"dashboard {decision} approval {aid}" + (f": {reason}" if reason else "")
+    STORE.emit_event("info", "approval_decision", msg)
     return jsonify({"ok": True})
 
 

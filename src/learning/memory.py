@@ -238,6 +238,53 @@ def strategy_lessons_text(store, min_n: int = 3) -> str:
     return "\n".join(parts)
 
 
+def operator_rejection_lessons(store, limit: int = 20) -> str:
+    """What the OPERATOR won't accept, learned from rejected approvals.
+
+    Each time the human rejects a proposed trade we capture its key attributes
+    (and any reason they gave). This summary is fed to the strategy and research
+    agents so they stop proposing the same kind of trade."""
+    try:
+        rejected = store.rejected_approvals(limit)
+    except Exception:  # noqa: BLE001
+        return ""
+    if not rejected:
+        return ""
+
+    lines, prices = [], []
+    for r in rejected:
+        try:
+            i = json.loads(r.get("intent_json") or "{}")
+        except Exception:  # noqa: BLE001
+            continue
+        price = i.get("limit_price")
+        if isinstance(price, (int, float)):
+            prices.append(price)
+        title = i.get("symbol", "?")
+        try:
+            t = store.get_tracked(i.get("venue", ""), i.get("symbol", ""))
+            if t and t.get("market"):
+                title = t["market"]
+        except Exception:  # noqa: BLE001
+            pass
+        desc = (f"{i.get('side','?')} {title[:60]} "
+                f"(price {price}, notional ${i.get('notional',0):.2f}, "
+                f"conf {i.get('confidence',0):.2f}, edge {i.get('edge',0):.1f})")
+        if r.get("decided_reason"):
+            desc += f" — you said: {r['decided_reason'][:80]}"
+        lines.append("- " + desc)
+
+    parts = [f"Trades YOU (the operator) have REJECTED ({len(lines)}). Do NOT propose "
+             "similar trades again; treat these as hard preferences:"]
+    parts.extend(lines[:8])
+    # cheap pattern hint: rejections clustered on extreme-longshot contracts
+    longshots = sum(1 for p in prices if p is not None and (p < 0.02 or p > 0.98))
+    if longshots >= 2:
+        parts.append("- PATTERN: you reject longshot event contracts priced near 0 or 1. "
+                     "Avoid proposing near-zero/near-one priced contracts unless evidence is exceptional.")
+    return "\n".join(parts)
+
+
 def category_patterns(store, min_n: int = 4) -> list[str]:
     """Mine *kinds* of markets the agent systematically misjudges or over-rejects.
 

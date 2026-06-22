@@ -46,7 +46,7 @@ SCHEMA = {
         CREATE TABLE IF NOT EXISTS approvals (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             intent_json TEXT, status TEXT,
-            created_at TEXT, decided_at TEXT
+            created_at TEXT, decided_at TEXT, decided_reason TEXT
         )""",
     "commands": """
         CREATE TABLE IF NOT EXISTS commands (
@@ -104,6 +104,14 @@ SCHEMA = {
             thesis_id INTEGER PRIMARY KEY,
             text TEXT, model TEXT, sig INTEGER, created_at TEXT
         )""",
+    # Exact prompt/context handed to each LLM agent on every invocation, so an
+    # operator can inspect what any agent was "thinking with" at any time.
+    "agent_contexts": """
+        CREATE TABLE IF NOT EXISTS agent_contexts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT, cycle TEXT, agent TEXT, symbol TEXT,
+            thesis_id INTEGER, messages_json TEXT
+        )""",
 }
 
 # Tables that form the Discord bridge contract.
@@ -144,7 +152,8 @@ class Store:
 
     def _migrate(self) -> None:
         """Add columns introduced after a DB was first created (idempotent)."""
-        wanted = {"tracked_events": [("last_decision", "TEXT"), ("last_reason", "TEXT")]}
+        wanted = {"tracked_events": [("last_decision", "TEXT"), ("last_reason", "TEXT")],
+                  "approvals": [("decided_reason", "TEXT")]}
         for table, cols in wanted.items():
             have = set(self.table_columns(table))
             with self.conn() as c:
@@ -284,6 +293,48 @@ class Store:
             return [dict(r) for r in c.execute(
                 "SELECT * FROM trades WHERE symbol=? ORDER BY id",
                 (symbol,)).fetchall()]
+
+    # ---- agent contexts (the exact prompt each agent was given) ----
+    def log_agent_context(self, agent: str, messages: list, *, symbol: str = "",
+                          thesis_id=None, cycle: str = "", keep: int = 400) -> int:
+        with self.conn() as c:
+            cur = c.execute(
+                "INSERT INTO agent_contexts(ts,cycle,agent,symbol,thesis_id,messages_json)"
+                " VALUES(?,?,?,?,?,?)",
+                (_now(), cycle, agent, symbol, thesis_id, json.dumps(messages)),
+            )
+            # bounded retention: drop the oldest beyond `keep`
+            c.execute(
+                "DELETE FROM agent_contexts WHERE id <= "
+                "(SELECT MAX(id) FROM agent_contexts) - ?", (keep,))
+            return cur.lastrowid
+
+    def recent_agent_contexts(self, limit: int = 60, agent: Optional[str] = None,
+                              symbol: Optional[str] = None) -> list[dict]:
+        """Lightweight index (no message bodies) of recent agent invocations."""
+        q = ("SELECT id, ts, cycle, agent, symbol, thesis_id FROM agent_contexts")
+        clauses, args = [], []
+        if agent:
+            clauses.append("agent=?"); args.append(agent)
+        if symbol:
+            clauses.append("symbol=?"); args.append(symbol)
+        if clauses:
+            q += " WHERE " + " AND ".join(clauses)
+        q += " ORDER BY id DESC LIMIT ?"; args.append(limit)
+        with self.conn() as c:
+            return [dict(r) for r in c.execute(q, args).fetchall()]
+
+    def get_agent_context(self, ctx_id: int) -> Optional[dict]:
+        with self.conn() as c:
+            r = c.execute("SELECT * FROM agent_contexts WHERE id=?", (ctx_id,)).fetchone()
+            if not r:
+                return None
+            d = dict(r)
+            try:
+                d["messages"] = json.loads(d.pop("messages_json") or "[]")
+            except Exception:  # noqa: BLE001
+                d["messages"] = []
+            return d
 
     # ---- LLM explanations (dashboard-generated narratives) ----
     def get_explanation(self, thesis_id: int) -> Optional[dict]:
@@ -502,10 +553,23 @@ class Store:
             ).fetchone()
             return dict(r) if r else None
 
-    def set_approval_status(self, approval_id: int, status: str) -> None:
+    def set_approval_status(self, approval_id: int, status: str,
+                            reason: str | None = None) -> None:
         with self.conn() as c:
-            c.execute("UPDATE approvals SET status=?,decided_at=? WHERE id=?",
-                      (status, _now(), approval_id))
+            if reason is not None:
+                c.execute("UPDATE approvals SET status=?,decided_at=?,decided_reason=? WHERE id=?",
+                          (status, _now(), reason, approval_id))
+            else:
+                c.execute("UPDATE approvals SET status=?,decided_at=? WHERE id=?",
+                          (status, _now(), approval_id))
+
+    def rejected_approvals(self, limit: int = 20) -> list[dict]:
+        """Most recent operator-rejected trade proposals (with any reason given),
+        newest first — the signal for learning what the operator won't accept."""
+        with self.conn() as c:
+            return [dict(r) for r in c.execute(
+                "SELECT * FROM approvals WHERE status='rejected' "
+                "ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
 
     # ---- commands ----
     def pending_commands(self) -> list[dict]:

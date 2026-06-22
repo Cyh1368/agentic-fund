@@ -11,6 +11,9 @@ class BaseAgent:
     tier = "mid"
     system_prompt = "You are a careful financial analysis agent."
     output_schema: Type[BaseModel] = BaseModel
+    # Optional callable(agent_name, messages, context) set by the orchestrator to
+    # persist the exact prompt this agent was given, for operator inspection.
+    recorder = None
 
     def __init__(self, llm):
         self.llm = llm  # agents only get the LLM client, never venue credentials
@@ -21,4 +24,9 @@ class BaseAgent:
     def run(self, context: dict):
         messages = [{"role": "system", "content": self.system_prompt}]
         messages.extend(self.build_messages(context))
+        if self.recorder is not None:
+            try:
+                self.recorder(self.name, messages, context)
+            except Exception:  # noqa: BLE001 — capturing context must never break a cycle
+                pass
         return self.llm.complete(self.tier, messages, self.output_schema)

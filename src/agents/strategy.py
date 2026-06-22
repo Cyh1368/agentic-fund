@@ -30,7 +30,10 @@ class StrategyAgent(BaseAgent):
         "into the high-level approaches/markets that have actually made money and "
         "pull back from those that have lost — unless the operator directive says "
         "otherwise. Always include any market the operator explicitly asked to look "
-        "into. Return the symbols to research (best first) and a one-line rationale "
+        "into. Crucially, RESPECT the operator's past rejections (`operator_lessons`): "
+        "if the human has rejected a kind of trade before, do not point research at "
+        "similar markets again — those will just be rejected. "
+        "Return the symbols to research (best first) and a one-line rationale "
         "that references the directive and/or what has worked."
     )
 
@@ -47,6 +50,9 @@ class StrategyAgent(BaseAgent):
         strat = context.get("strategy_lessons")
         if strat:
             prompt += "\n\n" + strat
+        op = context.get("operator_lessons")
+        if op:
+            prompt += "\n\n" + op
         lessons = context.get("lessons")
         if lessons:
             prompt += "\n\n" + lessons

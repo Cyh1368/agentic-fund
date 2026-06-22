@@ -114,6 +114,11 @@ class ResearchAgent(BaseAgent):
             prompt += ("\n\nDesk-level strategy track record (what kinds of trades have "
                        "made or lost money — let it calibrate how aggressive vs cautious "
                        "to be here):\n" + strat)
+        op = context.get("operator_lessons")
+        if op:
+            prompt += ("\n\nThe operator has rejected the trades below before. If this "
+                       "candidate resembles them, lower your confidence sharply (the human "
+                       "will not accept it):\n" + op)
         lessons = context.get("lessons")
         if lessons:
             prompt += "\n\n" + lessons
