@@ -1,0 +1,8 @@
+{
+  "candidates": [
+    {"venue": "kalshi", "symbol": "FORCE-YES", "market": "Deterministic test market",
+     "price": 0.40, "kind": "event_contract", "news": ["fixture"],
+     "force_prob": 0.80, "force_confidence": 0.90}
+  ],
+  "quotes": {"FORCE-YES": 0.40}
+}

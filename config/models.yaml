@@ -1,0 +1,25 @@
+# Model routing tiers for OpenRouter.
+# IDs/prices verified against https://openrouter.ai/api/v1/models at build time.
+# Prices are USD per 1K tokens (OpenRouter lists per token; x1000).
+tiers:
+  cheap:
+    # monitoring, classification, event filtering, formatting
+    model: "google/gemini-2.5-flash-lite"
+    max_tokens: 512
+    price_per_1k_in: 0.0001
+    price_per_1k_out: 0.0004
+    timeout: 30
+  mid:
+    # research synthesis (the bulk of reasoning)
+    model: "openai/gpt-4o-mini"
+    max_tokens: 1024
+    price_per_1k_in: 0.00015
+    price_per_1k_out: 0.0006
+    timeout: 60
+  strong:
+    # orchestrator final allocation + critic red-team only
+    model: "anthropic/claude-sonnet-4.6"
+    max_tokens: 1024
+    price_per_1k_in: 0.003
+    price_per_1k_out: 0.015
+    timeout: 90

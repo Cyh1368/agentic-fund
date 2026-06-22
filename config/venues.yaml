@@ -1,0 +1,19 @@
+# Per-venue configuration. mode: paper | live.
+# A venue only trades live if MODE=live AND mode: live AND its enable flag.
+venues:
+  alpaca:
+    enabled: true
+    mode: paper
+    instruments: ["crypto", "stocks"]
+    fees:
+      crypto_maker: 0.0015
+      crypto_taker: 0.0025
+  kalshi:
+    enabled: true
+    mode: paper        # uses demo env even when "live" here unless KALSHI_ENV=prod
+    instruments: ["event_contracts"]
+  polymarket:
+    enabled: false
+    mode: paper        # read-only by default
+    instruments: ["event_contracts"]
+    read_only: true

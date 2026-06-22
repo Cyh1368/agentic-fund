@@ -1,0 +1,12 @@
+# Hard risk limits — enforced by non-LLM code in src/risk/engine.py.
+# No LLM output may raise any of these.
+max_position_pct: 0.35          # max fraction of equity in a single position
+max_concurrent_positions: 5
+daily_loss_limit_usd: 15.0      # realized-loss kill switch for the day
+kelly_fraction: 0.25           # quarter-Kelly
+min_edge_multiple: 2.0         # est. edge must exceed round-trip cost by this
+min_confidence: 0.55           # below this, do not trade
+# Kalshi coin-flip guard: skip contracts priced near 0.50 (fee curve peak)
+# unless edge is large.
+coinflip_band: 0.05            # |price-0.50| < this is "coin-flip"
+coinflip_min_edge_multiple: 4.0

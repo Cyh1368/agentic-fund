@@ -1,0 +1,8 @@
+{
+  "candidates": [
+    {"venue": "kalshi", "symbol": "TESTMKT-YES", "market": "Will it rain tomorrow?",
+     "price": 0.40, "kind": "event_contract", "catalyst": "fixture",
+     "news": ["headline a", "headline b"]}
+  ],
+  "quotes": {"TESTMKT-YES": 0.40}
+}

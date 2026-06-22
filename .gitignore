@@ -1,0 +1,9 @@
+data/
+secrets/
+*.db
+.venv/
+__pycache__/
+*.pyc
+.env
+.env.test
+*:Zone.Identifier

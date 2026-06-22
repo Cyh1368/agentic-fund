@@ -1,0 +1,12 @@
+# Cross-venue arbitrage: equivalent binary event markets quoted on >1 venue.
+# The agent buys YES on the cheaper venue and NO on the dearer one to lock the
+# price gap. Verify each pair really is the SAME resolving event before live use.
+min_divergence: 0.03      # ignore cross-venue gaps below this (noise/latency)
+auto_pair: false          # also auto-propose pairs by title overlap (heuristic)
+pairs:
+  # Example (symbols illustrative — replace with real venue tickers):
+  # - id: btc-100k-eoy
+  #   event: "Will BTC be above $100k at year end?"
+  #   legs:
+  #     - {venue: kalshi, symbol: BTCEOY-100K}
+  #     - {venue: polymarket, symbol: btc-100k-2026}
